@@ -1,14 +1,19 @@
-"""DS3Net: Dense Spiking Spectral-Spatial network for hyperspectral classification.
+"""SpikeCQA: Spiking Centre-Query Aggregation network for hyperspectral pixels.
 
-Every hidden activation is a binary spike (parametric LIF, soft reset). Residual
-connections add currents to membrane inputs, so all convs after the analog
-encoder receive binary input. All spatial convs are *valid*, so a (2R+1)^2 patch
-maps to one prediction and a whole padded scene gives exactly the same
-predictions as patch-by-patch inference in one pass.
+MS2GCAN builds an L x L Pearson graph over all L pixels of a patch and then reads
+out only the centre node. SpikeCQA queries from the centre only (cost L, not L^2):
+
+ 1. a spiking spectral encoder turns every pixel into binary spike trains;
+ 2. a spiking multi-scale depthwise block adds local spatial structure;
+ 3. the centre pixel attends to the patch with weights = spectral affinity (raw
+    spectra) x spike affinity (spike codes) x learnable distance decay; the
+    attended result becomes the query of the next hop;
+ 4. centre and hop currents drive a LIF layer; logits are averaged over time.
 """
 import math
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 class ATan(torch.autograd.Function):
@@ -24,59 +29,72 @@ class ATan(torch.autograd.Function):
 
 
 class PLIF(nn.Module):
-    """LIF with learnable per-channel leak; input [T*N,C,H,W]."""
-    def __init__(self, ch, T):
+    """LIF with learnable per-channel leak and soft reset. Input [T,...,C]."""
+    def __init__(self, ch):
         super().__init__()
-        self.T = T
-        self.w = nn.Parameter(torch.full((1, ch, 1, 1), 0.5))
+        self.w = nn.Parameter(torch.zeros(ch))
 
     def forward(self, x):
-        x = x.view(self.T, -1, *x.shape[1:])
         leak, v, out = torch.sigmoid(self.w), 0.0, []
-        for t in range(self.T):
-            v = leak * v + x[t]
+        for xt in x:
+            v = leak * v + xt
             s = ATan.apply(v - 1.0)
             v = v - s
             out.append(s)
-        return torch.cat(out, 0)
+        return torch.stack(out)
 
 
-class Block(nn.Module):
-    """LIF -> parallel depthwise 3x3 (dilation d) + centre path -> LIF -> 1x1."""
-    def __init__(self, ch, T, d, drop):
-        super().__init__()
-        self.d = d
-        self.lif1, self.lif2 = PLIF(ch, T), PLIF(2 * ch, T)
-        self.dw = nn.Conv2d(ch, ch, 3, dilation=d, groups=ch, bias=False)
-        self.pw = nn.Conv2d(ch, ch, 1, bias=False)
-        self.bn1 = nn.BatchNorm2d(2 * ch)
-        self.mix = nn.Conv2d(2 * ch, ch, 1, bias=False)
-        self.bn2 = nn.BatchNorm2d(ch)
-        self.drop = nn.Dropout2d(drop)
-
+class BN(nn.BatchNorm1d):
+    """BatchNorm over the last dimension of any-rank input."""
     def forward(self, x):
-        d = self.d
-        s = self.lif1(x)
-        h = torch.cat([self.dw(s), self.pw(s[..., d:-d, d:-d])], 1)
-        h = self.bn2(self.mix(self.lif2(self.bn1(h))))
-        return x[..., d:-d, d:-d] + self.drop(h)
+        return super().forward(x.reshape(-1, x.shape[-1])).view_as(x)
 
 
-class DS3Net(nn.Module):
-    def __init__(self, bands, classes, ch=96, T=3, dilations=(1, 1, 2, 2, 3), drop=0.1):
+class SpikeCQA(nn.Module):
+    def __init__(self, bands, classes, size, ch=64, T=3, hops=2, drop=0.2, spatial=True, spec=True):
         super().__init__()
-        self.T, self.radius = T, sum(dilations)
-        self.enc = nn.Sequential(nn.Conv2d(bands, ch, 1, bias=False), nn.BatchNorm2d(ch))
-        # learnable per-step gain/offset makes the constant input vary over time
-        self.gain = nn.Parameter(torch.linspace(0.75, 1.25, T).view(T, 1, 1, 1, 1).repeat(1, 1, ch, 1, 1))
-        self.offs = nn.Parameter(torch.zeros(T, 1, ch, 1, 1))
-        self.blocks = nn.ModuleList(Block(ch, T, d, drop) for d in dilations)
-        self.lif = PLIF(ch, T)
-        self.head = nn.Conv2d(ch, classes, 1)
+        self.T, self.size, self.hops, self.spatial, self.spec = T, size, hops, spatial, spec
+        self.fc1, self.bn1 = nn.Linear(bands, 2 * ch, bias=False), BN(2 * ch)
+        self.gain = nn.Parameter(torch.linspace(.75, 1.25, T).view(T, 1, 1, 1).repeat(1, 1, 1, 2 * ch))
+        self.lif1 = PLIF(2 * ch)
+        self.fc2, self.bn2, self.lif2 = nn.Linear(2 * ch, ch, bias=False), BN(ch), PLIF(ch)
+        if spatial:
+            self.dw = nn.ModuleList(nn.Conv2d(ch, ch, k, padding=k // 2, groups=ch, bias=False) for k in (3, 5))
+            self.bn3, self.lif3 = BN(ch), PLIF(ch)
+        self.temp = nn.Parameter(torch.full((hops,), 2.0))       # affinity sharpness (log)
+        self.decay = nn.Parameter(torch.full((hops,), -4.0))     # distance decay (log)
+        g = torch.arange(size) - size // 2
+        self.register_buffer('d2', (g[:, None] ** 2 + g[None] ** 2).flatten().float())
+        self.val = nn.ModuleList(nn.Linear(ch, ch, bias=False) for _ in range(hops + 1))
+        self.bn4, self.lif4 = BN((hops + 1) * ch), PLIF((hops + 1) * ch)
+        self.drop = nn.Dropout(drop)
+        self.head = nn.Linear((hops + 1) * ch, classes)
 
-    def forward(self, x):                       # x [N,bands,H,W]
-        x = (self.enc(x).unsqueeze(0) * self.gain + self.offs).flatten(0, 1)
-        for b in self.blocks:
-            x = b(x)
-        x = self.head(self.lif(x))
-        return x.view(self.T, -1, *x.shape[1:]).mean(0)   # [N,classes,h,w]
+    @staticmethod
+    def unit(x):
+        return F.normalize(x - x.mean(-1, keepdim=True), dim=-1, eps=1e-6)
+
+    def forward(self, x):                                   # [N,L,bands]
+        N, L, _ = x.shape
+        cur = self.bn1(self.fc1(x)).unsqueeze(0) * self.gain
+        s = self.lif1(cur)
+        m = self.bn2(self.fc2(s))
+        s = self.lif2(m)
+        if self.spatial:
+            y = s.flatten(0, 1).transpose(1, 2).reshape(self.T * N, -1, self.size, self.size)
+            y = sum(c(y) for c in self.dw).flatten(2).transpose(1, 2).reshape(self.T, N, L, -1)
+            s = self.lif3(m + self.bn3(y))
+        c = L // 2
+        code = self.unit(s.mean(0))                         # firing-rate code [N,L,C]
+        raw = self.unit(x)
+        q, r, parts = code[:, c], raw[:, c], [self.val[0](s[:, :, c])]
+        for h in range(self.hops):
+            a = torch.einsum('nlc,nc->nl', code, q)
+            if self.spec:
+                a = a + torch.einsum('nlc,nc->nl', raw, r)
+            w = torch.softmax(self.temp[h].exp() * a - self.decay[h].exp() * self.d2, -1)
+            parts.append(self.val[h + 1](torch.einsum('nl,tnlc->tnc', w, s)))
+            q = F.normalize(q + torch.einsum('nl,nlc->nc', w, code), dim=-1)
+            r = F.normalize(r + torch.einsum('nl,nlc->nc', w, raw), dim=-1)
+        z = self.lif4(self.bn4(torch.cat(parts, -1)))
+        return self.head(self.drop(z)).mean(0)

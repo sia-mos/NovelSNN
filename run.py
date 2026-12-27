@@ -1,6 +1,6 @@
-"""Train/evaluate DS3Net or MS2GCAN on one scene, one seed, same split.
+"""Train/evaluate SpikeCQA or MS2GCAN on one scene, one seed, same split.
 
-python run.py --data scene.npz --model ds3 --out results/x.json
+python run.py --data scene.npz --model cqa --out results/x.json
 npz: data [H,W,S], tr [H,W], te [H,W] (0 = unlabelled, classes from 1).
 --val holds out 20% of the TRAINING labels and scores there; test is not touched.
 """
@@ -10,11 +10,13 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from sklearn.metrics import confusion_matrix
-from model import DS3Net, PLIF
+from model import SpikeCQA, PLIF
 
 BASE = {'PU': dict(size=19, K_hop=2, hidden=32, bs=64),      # authors' settings
         'HU': dict(size=13, K_hop=1, hidden=96, bs=32),
-        'WHLK': dict(size=15, K_hop=1, hidden=48, bs=32)}
+        'WHLK': dict(size=15, K_hop=1, hidden=48, bs=32),
+        'IP': dict(size=19, K_hop=2, hidden=32, bs=64),      # development scenes, not benchmarks
+        'SA': dict(size=19, K_hop=2, hidden=32, bs=64)}
 
 
 def scores(y, p, C):
@@ -27,10 +29,11 @@ def scores(y, p, C):
 def main():
     a = argparse.ArgumentParser()
     a.add_argument('--data', required=True); a.add_argument('--name', choices=BASE, required=True)
-    a.add_argument('--model', choices=['ds3', 'ms2gcan'], required=True)
+    a.add_argument('--model', choices=['cqa', 'ms2gcan'], required=True)
     a.add_argument('--baseline-dir'); a.add_argument('--out', required=True)
     a.add_argument('--epochs', type=int); a.add_argument('--lr', type=float, default=1e-4, help='baseline lr'); a.add_argument('--steps', type=int, default=2000)
-    a.add_argument('--ch', type=int, default=96); a.add_argument('--T', type=int, default=3)
+    a.add_argument('--opt', type=json.loads, default={}, help='SpikeCQA kwargs as json')
+    a.add_argument('--size', type=int, default=19); a.add_argument('--noise', type=float, default=.1); a.add_argument('--mix', type=float, default=.2)
     a.add_argument('--seed', type=int, default=0); a.add_argument('--threads', type=int, default=4)
     a.add_argument('--val', action='store_true'); a.add_argument('--log', type=int, default=20)
     a = a.parse_args()
@@ -50,8 +53,8 @@ def main():
     ltr, lte = np.argwhere(tr > 0), np.argwhere(te > 0)
     ytr, yte = tr[tr > 0] - 1, te[te > 0] - 1
     cfg = BASE[a.name]
-    if a.model == 'ds3':
-        net = DS3Net(S, C, a.ch, a.T); R, bs = net.radius, 64
+    if a.model == 'cqa':
+        net = SpikeCQA(S, C, a.size, **a.opt); R, bs = a.size // 2, 64
     else:
         spec = importlib.util.spec_from_file_location('MS2GCAN', Path(a.baseline_dir) / 'MS2GCAN.py')
         m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
@@ -66,12 +69,12 @@ def main():
         return P[:, (i[:, None] + off)[:, :, None], (j[:, None] + off)[:, None, :]].transpose(0, 1)
 
     def fwd(n, x):
-        return n(x)[..., 0, 0] if a.model == 'ds3' else n(x.flatten(2).transpose(1, 2))
+        return n(x.flatten(2).transpose(1, 2))
 
     n = len(ltr); spe = max(1, n // bs + (n % bs > 1))
     ep = a.epochs or (200 if a.model == 'ms2gcan' else max(1, round(a.steps / spe)))
     Y = torch.as_tensor(ytr); t0 = time.time()
-    if a.model == 'ds3':
+    if a.model == 'cqa':
         opt = torch.optim.AdamW(net.parameters(), 1e-9, weight_decay=0.02)
         sch = torch.optim.lr_scheduler.OneCycleLR(opt, 3e-3, total_steps=ep * spe, pct_start=0.15)
         ema = copy.deepcopy(net).eval()
@@ -85,19 +88,19 @@ def main():
         perm = np.random.permutation(n)
         for b in range(spe):
             idx = perm[b * bs:(b + 1) * bs]; x, y = patches(ltr[idx]), Y[idx]
-            if a.model == 'ds3':
+            if a.model == 'cqa':
                 k = random.randrange(4); x = torch.rot90(x, k, (2, 3))
                 if random.random() < .5: x = x.flip(3)
-                x = x * (1 + .1 * torch.randn(len(x), 1, 1, 1)) + .1 * torch.randn(len(x), S, 1, 1) + .03 * torch.randn_like(x)
-                lam = float(np.random.beta(.2, .2)); q = torch.randperm(len(x))
+                x = x * (1 + a.noise * torch.randn(len(x), 1, 1, 1)) + a.noise * torch.randn(len(x), S, 1, 1)
+                lam = float(np.random.beta(a.mix, a.mix)) if a.mix else 1.0; q = torch.randperm(len(x))
                 o = fwd(net, lam * x + (1 - lam) * x[q])
                 loss = lam * F.cross_entropy(o, y, label_smoothing=.05) + (1 - lam) * F.cross_entropy(o, y[q], label_smoothing=.05)
             else:
                 o = fwd(net, x); loss = F.cross_entropy(o, y)
             opt.zero_grad(); loss.backward()
-            if a.model == 'ds3': torch.nn.utils.clip_grad_norm_(net.parameters(), 1.)
+            if a.model == 'cqa': torch.nn.utils.clip_grad_norm_(net.parameters(), 1.)
             opt.step(); step += 1
-            if a.model == 'ds3':
+            if a.model == 'cqa':
                 sch.step(); d = min(.995, step / (step + 10))
                 with torch.no_grad():
                     for p, r in zip(ema.state_dict().values(), net.state_dict().values()):
@@ -109,18 +112,13 @@ def main():
         if e % a.log == 0 or e == ep - 1:
             print(f'{a.name} {a.model} ep {e+1}/{ep} loss {tot/spe:.4f} acc {cor/n:.4f} {time.time()-t0:.0f}s', flush=True)
     t1 = time.time()
-    if a.model == 'ds3': net = ema
+    if a.model == 'cqa': net = ema
     else: net.load_state_dict(state)
     net.eval(); rates = []
     with torch.no_grad():
-        if a.model == 'ds3':                     # exact dense inference, in tiles of rows
-            hs = [m.register_forward_hook(lambda m, i, o: rates.append(o.mean().item())) for m in net.modules() if isinstance(m, PLIF)]
-            pr = torch.cat([net(P[None, :, i:min(i + 64, H) + 2 * R])[0].argmax(0) for i in range(0, H, 64)]).numpy()
-            p = pr[lte[:, 0], lte[:, 1]]
-            chk = fwd(net, patches(lte[:256])).argmax(1).numpy()
-            print('dense==patch agreement', (chk == p[:256]).mean())
-        else:
-            p = np.concatenate([fwd(net, patches(lte[i:i + 256])).argmax(1).numpy() for i in range(0, len(lte), 256)])
+        for m in net.modules():
+            if isinstance(m, PLIF): m.register_forward_hook(lambda m, i, o: rates.append(o.mean().item()))
+        p = np.concatenate([fwd(net, patches(lte[i:i + 256])).argmax(1).numpy() for i in range(0, len(lte), 256)])
     r = dict(dataset=a.name, model=a.model, seed=a.seed, split='val' if a.val else 'test', n_train=n, n_eval=len(lte),
              **scores(yte, p, C), params=sum(q.numel() for q in net.parameters()), epochs=ep,
              train_s=t1 - t0, eval_s=time.time() - t1, spike_rate=float(np.mean(rates)) if rates else None)
