@@ -51,7 +51,7 @@ class BN(nn.BatchNorm1d):
 
 
 class SpikeCQA(nn.Module):
-    def __init__(self, bands, classes, size, ch=64, T=3, hops=2, drop=0.2, spatial=True, spec=True):
+    def __init__(self, bands, classes, size, ch=64, T=3, hops=2, drop=0.2, spatial=True, spec=True, temp=2.0):
         super().__init__()
         self.T, self.size, self.hops, self.spatial, self.spec = T, size, hops, spatial, spec
         self.fc1, self.bn1 = nn.Linear(bands, 2 * ch, bias=False), BN(2 * ch)
@@ -61,7 +61,7 @@ class SpikeCQA(nn.Module):
         if spatial:
             self.dw = nn.ModuleList(nn.Conv2d(ch, ch, k, padding=k // 2, groups=ch, bias=False) for k in (3, 5))
             self.bn3, self.lif3 = BN(ch), PLIF(ch)
-        self.temp = nn.Parameter(torch.full((hops,), 2.0))       # affinity sharpness (log)
+        self.temp = nn.Parameter(torch.full((hops,), float(temp)))       # affinity sharpness (log)
         self.decay = nn.Parameter(torch.full((hops,), -4.0))     # distance decay (log)
         g = torch.arange(size) - size // 2
         self.register_buffer('d2', (g[:, None] ** 2 + g[None] ** 2).flatten().float())

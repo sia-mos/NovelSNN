@@ -33,7 +33,7 @@ def main():
     a.add_argument('--baseline-dir'); a.add_argument('--out', required=True)
     a.add_argument('--epochs', type=int); a.add_argument('--lr', type=float, default=1e-4, help='baseline lr'); a.add_argument('--steps', type=int, default=2000)
     a.add_argument('--opt', type=json.loads, default={}, help='SpikeCQA kwargs as json')
-    a.add_argument('--size', type=int, default=19); a.add_argument('--noise', type=float, default=.1); a.add_argument('--mix', type=float, default=.2)
+    a.add_argument('--size', type=int, default=19); a.add_argument('--maxlr', type=float, default=3e-3); a.add_argument('--noise', type=float, default=.1); a.add_argument('--mix', type=float, default=.2)
     a.add_argument('--seed', type=int, default=0); a.add_argument('--threads', type=int, default=4)
     a.add_argument('--val', action='store_true'); a.add_argument('--log', type=int, default=20)
     a = a.parse_args()
@@ -76,7 +76,7 @@ def main():
     Y = torch.as_tensor(ytr); t0 = time.time()
     if a.model == 'cqa':
         opt = torch.optim.AdamW(net.parameters(), 1e-9, weight_decay=0.02)
-        sch = torch.optim.lr_scheduler.OneCycleLR(opt, 3e-3, total_steps=ep * spe, pct_start=0.15)
+        sch = torch.optim.lr_scheduler.OneCycleLR(opt, a.maxlr, total_steps=ep * spe, pct_start=0.15)
         ema = copy.deepcopy(net).eval()
     else:                                        # authors' recipe
         opt = torch.optim.Adam(net.parameters(), lr=a.lr)
