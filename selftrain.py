@@ -96,17 +96,26 @@ def confident(p, frac=.5):
 
 
 def run(X, tr, C, cfg):
-    """-> dict of stage name -> [H,W] predicted class map (0-based), final net, spike rate."""
-    sc = Scene(X, cfg['size']); loc, y = np.argwhere(tr > 0), tr[tr > 0] - 1
-    new = lambda: SpikeCQA(sc.S, C, cfg['size'], **cfg.get('opt', {}))
-    maps, sm = {}, lambda p: smooth(p, X, cfg['r'], cfg['sigma'], cfg['iters'])
-    net = fit(new(), sc, loc, y, cfg['steps'], cfg['lr'], cfg['noise'], cfg['mix'], log='teacher')
-    p = predict(net, sc); maps['teacher'] = p; p = sm(p); maps['teacher+smooth'] = p
-    for k in range(cfg['rounds']):
-        net = fit(new(), sc, loc, y, cfg['steps2'], cfg['lr'], cfg['noise'], cfg['mix'], confident(p, cfg['frac']), log=f'student{k + 1}')
-        p = predict(net, sc); maps[f'student{k + 1}'] = p; p = sm(p); maps[f'student{k + 1}+smooth'] = p
-    rates = []; hs = [m.register_forward_hook(lambda m, i, o: rates.append(o.mean().item())) for m in net.modules() if isinstance(m, PLIF)]
+    """-> dict stage -> [H,W,C] probabilities, nets, spike rate. Teachers use several window sizes."""
+    loc, y = np.argwhere(tr > 0), tr[tr > 0] - 1
+    maps, sm, nets = {}, lambda p: smooth(p, X, cfg['r'], cfg['sigma'], cfg['iters']), []
+
+    def stage(size, steps, pseudo, log):
+        sc = Scene(X, size); net = SpikeCQA(sc.S, C, size, **cfg.get('opt', {}))
+        net = fit(net, sc, loc, y, steps, cfg['lr'], cfg['noise'], cfg['mix'], pseudo, log=log)
+        nets.append((net, sc)); return predict(net, sc)
+
+    ps = []
+    for z in cfg['sizes']:
+        ps.append(stage(z, cfg['steps'], None, f'teacher{z}')); maps[f'teacher{z}'] = ps[-1]
+    t = sum(ps) / len(ps); maps['teachers'] = t; ts = sm(t); maps['teachers+smooth'] = ts
+    st = stage(cfg['size'], cfg['steps2'], confident(ts, cfg['frac']), 'student')
+    maps['student'] = st; maps['student+smooth'] = sm(st)
+    maps['all'] = (t + st) / 2; maps['all+smooth'] = sm(maps['all'])
+    rates = []; net, sc = nets[-1]
+    hs = [m.register_forward_hook(lambda m, i, o: rates.append(o.mean().item())) for m in net.modules() if isinstance(m, PLIF)]
     with torch.no_grad(): a = net(sc.patches(loc[:256])).softmax(-1)
-    q = predict(net, sc) if sc.H * sc.W < 30000 else None
-    if q is not None: print('scene vs patch max diff', (a - q[loc[:256, 0], loc[:256, 1]]).abs().max().item())
-    return maps, net, float(np.mean(rates[:5]))
+    for h in hs: h.remove()
+    b = st[loc[:256, 0], loc[:256, 1]]
+    print(f'scene vs patch: max diff {(a - b).abs().max().item():.2e}, spread {b.std(0).mean().item():.3f}', flush=True)
+    return maps, [n for n, _ in nets], float(np.mean(rates))
