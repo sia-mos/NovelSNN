@@ -26,9 +26,11 @@ On LongKou most of the gap comes from class 4 (90.5% recall against 95.4%).
 
 - **One seed.** There is no estimate of variation between seeds, so small gaps such as Houston's are not conclusive.
 - **The test sets were used more than once.** Pavia was scored for four versions of our model, LongKou three, Houston two. Settings were chosen on development data (below), but the decision to keep developing was made after seeing test scores. This makes our numbers somewhat optimistic. All versions are in `results/`.
-- **Unequal information on Pavia and LongKou.** SpikeCQA self-trains on the unlabelled spectra of the whole scene, test pixels included (transductive). It never receives test labels or test positions. MS2GCAN uses the full scene only for normalisation. An earlier version of ours without self-training scored 95.17 on Pavia and 96.40 on LongKou, so the Pavia OA gain comes with the self-training version. The final Houston model has no self-training.
+- **Unequal information on Pavia and LongKou.** SpikeCQA self-trains on the unlabelled spectra of the whole scene, test pixels included (transductive). It never receives test labels or test positions. MS2GCAN uses the full scene only for normalisation. Without this step, the average of the three label-only networks in the final run scored 96.72 on Pavia and 96.43 on LongKou (`stages` in the result files), so about half of the Pavia gain remains without it. The final Houston model has no self-training.
 - **Pavia split.** MS2GCAN's disjoint Pavia split files could not be found, so this uses its `PU_normal` protocol (0.2% per class, random). Do not compare with papers that use the disjoint split. In random splits, patches around training and test pixels overlap.
 - **Unequal tuning.** MS2GCAN ran with its authors' settings (200 epochs). A longer run at a higher learning rate gave lower OA: 95.10 on Pavia, 95.90 on LongKou. It was not tuned further.
+
+The full write-up is in [`report/SpikeCQA_report.pdf`](report/SpikeCQA_report.pdf).
 
 ## Method
 
