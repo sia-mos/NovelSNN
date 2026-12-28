@@ -51,9 +51,9 @@ class BN(nn.BatchNorm1d):
 
 
 class SpikeCQA(nn.Module):
-    def __init__(self, bands, classes, size, ch=64, T=3, hops=2, drop=0.2, spatial=True, spec=True, temp=2.0):
+    def __init__(self, bands, classes, size, ch=64, T=3, hops=2, drop=0.2, spatial=True, spec=True, temp=2.0, sym=False):
         super().__init__()
-        self.T, self.size, self.hops, self.spatial, self.spec = T, size, hops, spatial, spec
+        self.T, self.size, self.hops, self.spatial, self.spec, self.sym = T, size, hops, spatial, spec, sym
         self.fc1, self.bn1 = nn.Linear(bands, 2 * ch, bias=False), BN(2 * ch)
         self.gain = nn.Parameter(torch.linspace(.75, 1.25, T).view(T, 1, 1, 1).repeat(1, 1, 1, 2 * ch))
         self.lif1 = PLIF(2 * ch)
@@ -74,6 +74,13 @@ class SpikeCQA(nn.Module):
     def unit(x):
         return F.normalize(x - x.mean(-1, keepdim=True), dim=-1, eps=1e-6)
 
+    def conv(self, c, y):
+        w = c.weight
+        if self.sym:                                        # average over the 8 rotations/flips: D4-invariant model
+            w = (w + w.flip(-1)) / 2
+            w = sum(torch.rot90(w, k, (2, 3)) for k in range(4)) / 4
+        return F.conv2d(y, w, padding=c.padding, groups=c.groups)
+
     def forward(self, x):                                   # [N,L,bands]
         N, L, _ = x.shape
         cur = self.bn1(self.fc1(x)).unsqueeze(0) * self.gain
@@ -82,7 +89,7 @@ class SpikeCQA(nn.Module):
         s = self.lif2(m)
         if self.spatial:
             y = s.flatten(0, 1).transpose(1, 2).reshape(self.T * N, -1, self.size, self.size)
-            y = sum(c(y) for c in self.dw).flatten(2).transpose(1, 2).reshape(self.T, N, L, -1)
+            y = sum(self.conv(c, y) for c in self.dw).flatten(2).transpose(1, 2).reshape(self.T, N, L, -1)
             s = self.lif3(m + self.bn3(y))
         c = L // 2
         code = self.unit(s.mean(0))                         # firing-rate code [N,L,C]
