@@ -51,18 +51,21 @@ class BN(nn.BatchNorm1d):
 
 
 class SpikeCQA(nn.Module):
-    def __init__(self, bands, classes, size, ch=64, T=3, hops=2, drop=0.2, spatial=True, spec=True, temp=2.0, sym=False):
+    """Input [N,H,W,bands]. The spatial block uses valid convs (margin 2), so a
+    whole scene can be encoded once and every pixel classified from it."""
+    margin = 2
+
+    def __init__(self, bands, classes, size=19, ch=64, T=3, hops=2, drop=0.2, temp=0.0):
         super().__init__()
-        self.T, self.size, self.hops, self.spatial, self.spec, self.sym = T, size, hops, spatial, spec, sym
+        self.T, self.size, self.hops = T, size, hops
         self.fc1, self.bn1 = nn.Linear(bands, 2 * ch, bias=False), BN(2 * ch)
-        self.gain = nn.Parameter(torch.linspace(.75, 1.25, T).view(T, 1, 1, 1).repeat(1, 1, 1, 2 * ch))
+        self.gain = nn.Parameter(torch.linspace(.75, 1.25, T).view(T, 1, 1, 1, 1).repeat(1, 1, 1, 1, 2 * ch))
         self.lif1 = PLIF(2 * ch)
         self.fc2, self.bn2, self.lif2 = nn.Linear(2 * ch, ch, bias=False), BN(ch), PLIF(ch)
-        if spatial:
-            self.dw = nn.ModuleList(nn.Conv2d(ch, ch, k, padding=k // 2, groups=ch, bias=False) for k in (3, 5))
-            self.bn3, self.lif3 = BN(ch), PLIF(ch)
-        self.temp = nn.Parameter(torch.full((hops,), float(temp)))       # affinity sharpness (log)
-        self.decay = nn.Parameter(torch.full((hops,), -4.0))     # distance decay (log)
+        self.dw = nn.ModuleList(nn.Conv2d(ch, ch, k, groups=ch, bias=False) for k in (3, 5))
+        self.bn3, self.lif3 = BN(ch), PLIF(ch)
+        self.temp = nn.Parameter(torch.full((hops,), float(temp)))   # affinity sharpness (log)
+        self.decay = nn.Parameter(torch.full((hops,), -4.0))         # distance decay (log)
         g = torch.arange(size) - size // 2
         self.register_buffer('d2', (g[:, None] ** 2 + g[None] ** 2).flatten().float())
         self.val = nn.ModuleList(nn.Linear(ch, ch, bias=False) for _ in range(hops + 1))
@@ -74,34 +77,28 @@ class SpikeCQA(nn.Module):
     def unit(x):
         return F.normalize(x - x.mean(-1, keepdim=True), dim=-1, eps=1e-6)
 
-    def conv(self, c, y):
-        w = c.weight
-        if self.sym:                                        # average over the 8 rotations/flips: D4-invariant model
-            w = (w + w.flip(-1)) / 2
-            w = sum(torch.rot90(w, k, (2, 3)) for k in range(4)) / 4
-        return F.conv2d(y, w, padding=c.padding, groups=c.groups)
-
-    def forward(self, x):                                   # [N,L,bands]
-        N, L, _ = x.shape
-        cur = self.bn1(self.fc1(x)).unsqueeze(0) * self.gain
-        s = self.lif1(cur)
+    def encode(self, x):
+        """-> spikes [T,N,h,w,C], rate code [N,h,w,C], spectral code [N,h,w,bands]; h = H - 4."""
+        s = self.lif1(self.bn1(self.fc1(x)).unsqueeze(0) * self.gain)
         m = self.bn2(self.fc2(s))
-        s = self.lif2(m)
-        if self.spatial:
-            y = s.flatten(0, 1).transpose(1, 2).reshape(self.T * N, -1, self.size, self.size)
-            y = sum(self.conv(c, y) for c in self.dw).flatten(2).transpose(1, 2).reshape(self.T, N, L, -1)
-            s = self.lif3(m + self.bn3(y))
-        c = L // 2
-        code = self.unit(s.mean(0))                         # firing-rate code [N,L,C]
-        raw = self.unit(x)
+        y = self.lif2(m).flatten(0, 1).permute(0, 3, 1, 2)
+        y = self.dw[0](y[..., 1:-1, 1:-1]) + self.dw[1](y)
+        y = y.permute(0, 2, 3, 1).reshape(self.T, x.shape[0], *y.shape[2:], -1)
+        s = self.lif3(m[:, :, 2:-2, 2:-2] + self.bn3(y))
+        return s, self.unit(s.mean(0)), self.unit(x[:, 2:-2, 2:-2])
+
+    def read(self, s, code, raw):
+        """Centre-query aggregation. s [T,N,L,C], code [N,L,C], raw [N,L,bands] -> logits."""
+        c = s.shape[2] // 2
         q, r, parts = code[:, c], raw[:, c], [self.val[0](s[:, :, c])]
         for h in range(self.hops):
-            a = torch.einsum('nlc,nc->nl', code, q)
-            if self.spec:
-                a = a + torch.einsum('nlc,nc->nl', raw, r)
-            w = torch.softmax(self.temp[h].exp() * a - self.decay[h].exp() * self.d2, -1)
-            parts.append(self.val[h + 1](torch.einsum('nl,tnlc->tnc', w, s)))
-            q = F.normalize(q + torch.einsum('nl,nlc->nc', w, code), dim=-1)
-            r = F.normalize(r + torch.einsum('nl,nlc->nc', w, raw), dim=-1)
-        z = self.lif4(self.bn4(torch.cat(parts, -1)))
-        return self.head(self.drop(z)).mean(0)
+            a = (code @ q[..., None] + raw @ r[..., None]).squeeze(-1)
+            w = torch.softmax(self.temp[h].exp() * a - self.decay[h].exp() * self.d2, -1).unsqueeze(1)
+            parts.append(self.val[h + 1]((w @ s).squeeze(-2)))
+            q = F.normalize(q + (w @ code).squeeze(1), dim=-1)
+            r = F.normalize(r + (w @ raw).squeeze(1), dim=-1)
+        return self.head(self.drop(self.lif4(self.bn4(torch.cat(parts, -1))))).mean(0)
+
+    def forward(self, x):                       # x [N,size+4,size+4,bands]
+        s, code, raw = self.encode(x)
+        return self.read(s.flatten(2, 3), code.flatten(1, 2), raw.flatten(1, 2))
