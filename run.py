@@ -1,4 +1,4 @@
-"""Train and test SpikeCQA (ours) or MS2GCAN (baseline) on one scene, one seed, same split.
+"""Train and test SpikeCQA (ours), MS2GCAN or another comparison model on one scene, one seed, same split.
 
 python run.py --data PU.npz --name PU --model cqa --out results/PU_spikecqa.json
 npz (see prepare.py): data [H,W,S], tr [H,W], te [H,W]; 0 = unlabelled, classes from 1.
@@ -9,7 +9,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from sklearn.metrics import confusion_matrix
-import selftrain
+import baselines, selftrain
 
 BASE = {'PU': dict(size=19, K_hop=2, hidden=32, bs=64),      # MS2GCAN authors' settings
         'HU': dict(size=13, K_hop=1, hidden=96, bs=32),
@@ -57,10 +57,11 @@ def ms2gcan(X, tr, te, C, a):
 
 def main():
     a = argparse.ArgumentParser()
-    a.add_argument('--data', required=True); a.add_argument('--name', choices=BASE, required=True)
-    a.add_argument('--model', choices=['cqa', 'ms2gcan'], required=True); a.add_argument('--out', required=True)
+    a.add_argument('--data', required=True); a.add_argument('--name', required=True, help='PU, HU or WHLK')
+    a.add_argument('--model', choices=['cqa', 'ms2gcan', 'svm', *baselines.NETS], required=True); a.add_argument('--out', required=True)
     a.add_argument('--baseline-dir', help='folder holding MS2GCAN.py')
     a.add_argument('--epochs', type=int, default=200, help='baseline'); a.add_argument('--lr', type=float, default=1e-4, help='baseline')
+    a.add_argument('--steps', type=int, default=500, help='other networks')
     a.add_argument('--seed', type=int, default=0); a.add_argument('--threads', type=int, default=4)
     a = a.parse_args()
     random.seed(a.seed); np.random.seed(a.seed); torch.manual_seed(a.seed); torch.set_num_threads(a.threads)
@@ -75,10 +76,14 @@ def main():
         at = {k: p.argmax(-1).numpy()[te > 0] for k, p in maps.items()}
         pred = at[cfg['final']]
         extra = dict(config=cfg, spike_rate=rate, params_trained=sum(q.numel() for n in nets for q in n.parameters()), stages={k: {m: v for m, v in scores(yte, q, C).items() if m != 'per_class'} for k, q in at.items()})
+    elif a.model == 'svm':
+        pred, extra = baselines.svm(X, tr, te); net = None
+    elif a.model in baselines.NETS:
+        pred, net = baselines.network(a.model, X, tr, te, C, a.steps, a.lr); extra = dict(steps=a.steps, lr=a.lr)
     else:
         pred, net = ms2gcan(X, tr, te, C, a); extra = dict(epochs=a.epochs, lr=a.lr)
     r = dict(dataset=a.name, model=a.model, seed=a.seed, n_train=int((tr > 0).sum()), n_test=len(yte), **scores(yte, pred, C),
-             params=sum(q.numel() for q in net.parameters()), total_s=time.time() - t0, **extra)
+             params=sum(q.numel() for q in net.parameters()) if net else None, total_s=time.time() - t0, **extra)
     Path(a.out).parent.mkdir(parents=True, exist_ok=True); Path(a.out).write_text(json.dumps(r, indent=1))
     print(json.dumps({k: v for k, v in r.items() if k != 'per_class'}), flush=True)
 
