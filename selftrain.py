@@ -109,9 +109,11 @@ def run(X, tr, C, cfg):
     for z in cfg['sizes']:
         ps.append(stage(z, cfg['steps'], None, f'teacher{z}')); maps[f'teacher{z}'] = ps[-1]
     t = sum(ps) / len(ps); maps['teachers'] = t; ts = sm(t); maps['teachers+smooth'] = ts
-    st = stage(cfg['size'], cfg['steps2'], confident(ts, cfg['frac']), 'student')
-    maps['student'] = st; maps['student+smooth'] = sm(st)
-    maps['all'] = (t + st) / 2; maps['all+smooth'] = sm(maps['all'])
+    st = ps[-1]
+    if cfg['steps2']:
+        st = stage(cfg['size'], cfg['steps2'], confident(ts, cfg['frac']), 'student')
+        maps['student'] = st; maps['student+smooth'] = sm(st)
+        maps['all'] = (t + st) / 2; maps['all+smooth'] = sm(maps['all'])
     rates = []; net, sc = nets[-1]
     hs = [m.register_forward_hook(lambda m, i, o: rates.append(o.mean().item())) for m in net.modules() if isinstance(m, PLIF)]
     with torch.no_grad(): a = net(sc.patches(loc[:256])).softmax(-1)

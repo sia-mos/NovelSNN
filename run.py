@@ -14,9 +14,9 @@ import selftrain
 BASE = {'PU': dict(size=19, K_hop=2, hidden=32, bs=64),      # MS2GCAN authors' settings
         'HU': dict(size=13, K_hop=1, hidden=96, bs=32),
         'WHLK': dict(size=15, K_hop=1, hidden=48, bs=32)}
-# Chosen on Salinas / Indian Pines (few-label setting) and on held-out Houston TRAINING regions.
-FEW = dict(size=19, steps=300, steps2=400, lr=3e-3, noise=.03, mix=0, rounds=1, frac=.5, r=4, sigma=.2, iters=1, final='student1+smooth')
-CQA = {'PU': FEW, 'WHLK': FEW, 'HU': dict(FEW, steps=800, noise=.1, mix=.2, final='student1')}
+# Chosen on development data only: two Salinas splits and Indian Pines (few labels), held-out Houston TRAINING regions.
+FEW = dict(sizes=[11, 19, 27], size=19, steps=300, steps2=400, lr=3e-3, noise=.03, mix=0, frac=.5, r=4, sigma=.2, iters=1, final='student+smooth')
+CQA = {'PU': FEW, 'WHLK': FEW, 'HU': dict(FEW, sizes=[27], steps=800, steps2=0, noise=.1, mix=.2, final='teacher27')}
 
 
 def scores(y, p, C):
@@ -70,10 +70,11 @@ def main():
     X = X.reshape(-1, s[-1]); X = ((X - X.mean(0)) / (X.std(0) + 1e-8)).reshape(s)
     yte, t0, extra = te[te > 0] - 1, time.time(), {}
     if a.model == 'cqa':
-        cfg = CQA[a.name]; maps, net, rate = selftrain.run(X, tr, C, cfg)      # never receives te
+        cfg = CQA[a.name]; maps, nets, rate = selftrain.run(X, tr, C, cfg)     # never receives te
+        net = nets[-1]                                      # both finals use only the last network at inference
         at = {k: p.argmax(-1).numpy()[te > 0] for k, p in maps.items()}
         pred = at[cfg['final']]
-        extra = dict(config=cfg, spike_rate=rate, stages={k: {m: v for m, v in scores(yte, q, C).items() if m != 'per_class'} for k, q in at.items()})
+        extra = dict(config=cfg, spike_rate=rate, params_trained=sum(q.numel() for n in nets for q in n.parameters()), stages={k: {m: v for m, v in scores(yte, q, C).items() if m != 'per_class'} for k, q in at.items()})
     else:
         pred, net = ms2gcan(X, tr, te, C, a); extra = dict(epochs=a.epochs, lr=a.lr)
     r = dict(dataset=a.name, model=a.model, seed=a.seed, n_train=int((tr > 0).sum()), n_test=len(yte), **scores(yte, pred, C),
