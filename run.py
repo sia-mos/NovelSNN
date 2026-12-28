@@ -2,13 +2,14 @@
 
 python run.py --data scene.npz --model cqa --out results/x.json
 npz: data [H,W,S], tr [H,W], te [H,W] (0 = unlabelled, classes from 1).
---val holds out 20% of the TRAINING labels and scores there; test is not touched.
+--val holds out whole connected TRAINING regions and scores there; test is not touched.
 """
 import argparse, copy, importlib.util, json, random, sys, time
 from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
+from scipy import ndimage
 from sklearn.metrics import confusion_matrix
 from model import SpikeCQA, PLIF
 
@@ -42,11 +43,14 @@ def main():
     z = np.load(a.data); X = z['data'].astype(np.float32); tr, te = z['tr'].astype(int), z['te'].astype(int)
     assert not ((tr > 0) & (te > 0)).any(), 'train/test overlap'
     C = int(max(tr.max(), te.max()))
-    if a.val:                                    # validation comes from train only
+    if a.val:                                    # hold out ~1/4 of the connected TRAINING regions per class
         te = np.zeros_like(tr)
         for c in range(1, C + 1):
-            ij = np.argwhere(tr == c); ij = ij[np.random.permutation(len(ij))[:max(1, len(ij) // 5)]]
-            te[tuple(ij.T)] = c
+            lab, k = ndimage.label(tr == c, np.ones((3, 3)))
+            order, held = np.random.permutation(k) + 1, 0
+            for q in order[:max(k - 1, 0)]:
+                if held >= .25 * (tr == c).sum(): break
+                te[lab == q] = c; held += (lab == q).sum()
         tr = np.where(te > 0, 0, tr)
     H, W, S = X.shape
     X = X.reshape(-1, S); X = ((X - X.mean(0)) / (X.std(0) + 1e-8)).reshape(H, W, S)
